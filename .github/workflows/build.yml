@@ -329,8 +329,10 @@ jobs:
           test -n "$version"
           cd out/Release
           rm -f "AstraGram-v${version}-linux-${{ matrix.arch }}.zip"
-          zip "AstraGram-v${version}-linux-${{ matrix.arch }}.zip" AstraGram
-          test ! -f Updater || zip "AstraGram-v${version}-linux-${{ matrix.arch }}.zip" Updater
+          test -x Updater
+          test -x TelegramHelpers/TelegramWidgetHelper
+          zip "AstraGram-v${version}-linux-${{ matrix.arch }}.zip" \
+            AstraGram Updater TelegramHelpers/TelegramWidgetHelper
 
       # Packer 链接容器内的库，并按编译架构生成独立更新包。
       - name: Pack update.
@@ -342,7 +344,7 @@ jobs:
           -u $(id -u) \
           -v $PWD:/usr/src/tdesktop \
           $IMAGE_TAG \
-          bash -c "cd /usr/src/tdesktop/out/Release && ./Packer -version $version -path AstraGram -path Updater"
+          bash -c "cd /usr/src/tdesktop/out/Release && ./Packer -version $version -path AstraGram -path Updater -path TelegramHelpers/TelegramWidgetHelper"
           test -s "out/Release/${{ matrix.updater }}${version}"
 
       - name: Write artifact provenance.
