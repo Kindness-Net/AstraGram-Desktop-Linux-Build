@@ -50,12 +50,12 @@ jobs:
         include:
           - arch: x64
             runner: ubuntu-latest
-            updater: tlinuxupd
+            updater: td-update-linux-x64-
             ccache_arch: x86_64
             ccache_sha256: 508b2a1217dc6e04a23e967c7b95a0fb45d8a7e16fde9e180919698f2e2be060
           - arch: arm64
             runner: ubuntu-24.04-arm
-            updater: tlinuxarmupd
+            updater: td-update-linux-arm-
             ccache_arch: aarch64
             ccache_sha256: 9cdd30c768a5b06d27bea8ec28b138735c30910c1e845b66f522687ae950dadc
     timeout-minutes: 359
@@ -103,11 +103,6 @@ jobs:
             --version "$VERSION" \
             --appupdateversion "$APP_UPDATE_VERSION" \
             --workflow-path .github/workflows/build-release.yml
-
-      - name: Check packer cache guard.
-        run: |
-          set -euo pipefail
-          python3 -c "from pathlib import Path; assert b'ccache:disable' in Path('Telegram/SourceFiles/_other/packer.cpp').read_bytes()[:4096]"
 
       - name: Install ccache.
         env:
@@ -247,15 +242,6 @@ jobs:
           key: ${{ runner.OS }}-ayugram-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ${{ runner.OS }}-ayugram-${{ matrix.arch }}-
 
-      # Packer 是 Telegram 的构建依赖，私钥头文件必须在编译前就位
-      - name: Write packer signing key.
-        env:
-          PACKER_PRIVATE_H: ${{ secrets.PACKER_PRIVATE_H }}
-        run: |
-          set -euo pipefail
-          test -n "$PACKER_PRIVATE_H"
-          printf '%s' "$PACKER_PRIVATE_H" > Telegram/SourceFiles/_other/packer_private.h
-
       - name: Build AstraGram Desktop.
         run: |
           set -euo pipefail
@@ -336,16 +322,24 @@ jobs:
 
       # Packer 链接容器内的库，并按编译架构生成独立更新包。
       - name: Pack update.
+        id: update
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
         run: |
           set -euo pipefail
-          version=$(sed -n 's/^AppUpdateVersion  *//p' Telegram/build/version)
-          test -n "$version"
-          docker run --rm \
-          -u $(id -u) \
-          -v $PWD:/usr/src/tdesktop \
-          $IMAGE_TAG \
-          bash -c "cd /usr/src/tdesktop/out/Release && ./Packer -version $version -path AstraGram -path Updater -path TelegramHelpers/TelegramWidgetHelper"
-          test -s "out/Release/${{ matrix.updater }}${version}"
+          update=$(docker run --rm \
+            -u "$(id -u)" \
+            -v "$PWD:/usr/src/tdesktop" \
+            -w /usr/src/tdesktop \
+            -e UPDATE_SIGNING_KEY \
+            "$IMAGE_TAG" \
+            python3 scripts/package_update.py \
+              --packer out/Release/Packer \
+              --platform linux --arch "${{ matrix.arch }}" \
+              --input-dir out/Release --output-dir out/Release \
+              --path AstraGram --path Updater \
+              --path TelegramHelpers/TelegramWidgetHelper)
+          echo "path=$update" >> "$GITHUB_OUTPUT"
 
       - name: Write artifact provenance.
         env:
@@ -355,10 +349,10 @@ jobs:
           SOURCE_RUN_ATTEMPT: ${{ inputs.source_run_attempt }}
           VERSION: ${{ inputs.version }}
           APP_UPDATE_VERSION: ${{ inputs.appupdateversion }}
+          UPDATE_PACKAGE: ${{ steps.update.outputs.path }}
         run: |
           set -euo pipefail
           archive=$(ls out/Release/AstraGram-v*-linux-${{ matrix.arch }}.zip)
-          update="out/Release/${{ matrix.updater }}${APP_UPDATE_VERSION}"
           python3 .github/scripts/build_provenance.py write-artifact-manifest \
             --platform linux \
             --arch "${{ matrix.arch }}" \
@@ -374,7 +368,7 @@ jobs:
             --appupdateversion "$APP_UPDATE_VERSION" \
             --output "out/Release/provenance-linux-${{ matrix.arch }}.json" \
             --file "$archive" \
-            --file "$update"
+            --file "$UPDATE_PACKAGE"
 
       - name: Upload artifact.
         uses: actions/upload-artifact@v7
@@ -385,7 +379,3 @@ jobs:
             out/Release/${{ matrix.updater }}*
             out/Release/provenance-linux-${{ matrix.arch }}.json
           retention-days: 7
-
-      - name: Remove packer signing key.
-        if: always()
-        run: rm -f Telegram/SourceFiles/_other/packer_private.h
