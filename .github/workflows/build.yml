@@ -78,7 +78,7 @@ jobs:
       - name: Check out repository.
         uses: actions/checkout@v7
         with:
-          repository: Kindness-Kismet/AstraGram-Desktop
+          repository: Kindness-Net/AstraGram-Desktop
           ref: ${{ inputs.source_sha }}
           submodules: recursive
           persist-credentials: false
@@ -95,7 +95,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 .github/scripts/build_provenance.py validate-source \
-            --repository Kindness-Kismet/AstraGram-Desktop \
+            --repository Kindness-Net/AstraGram-Desktop \
             --sha "$SOURCE_SHA" \
             --ref "$SOURCE_REF" \
             --run-id "$SOURCE_RUN_ID" \
@@ -356,7 +356,7 @@ jobs:
           python3 .github/scripts/build_provenance.py write-artifact-manifest \
             --platform linux \
             --arch "${{ matrix.arch }}" \
-            --source-repository Kindness-Kismet/AstraGram-Desktop \
+            --source-repository Kindness-Net/AstraGram-Desktop \
             --source-ref "$SOURCE_REF" \
             --source-sha "$SOURCE_SHA" \
             --source-run-id "$SOURCE_RUN_ID" \
