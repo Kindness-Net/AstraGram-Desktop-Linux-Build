@@ -1,9 +1,14 @@
 name: Linux
-run-name: "Linux · source run #${{ inputs.source_run_id }}.${{ inputs.source_run_attempt }} · ${{ inputs.source_sha }}"
+run-name: "${{ inputs.build_only && 'Linux · manual build' || format('Linux · source run #{0}.{1}', inputs.source_run_id, inputs.source_run_attempt) }} · ${{ inputs.source_sha }}"
 
 on:
   workflow_dispatch:
     inputs:
+      build_only:
+        description: Build a main-branch commit without release provenance.
+        required: false
+        default: false
+        type: boolean
       source_sha:
         description: Exact source commit SHA.
         required: true
@@ -14,11 +19,11 @@ on:
         type: string
       source_run_id:
         description: Source Release workflow run ID.
-        required: true
+        required: false
         type: string
       source_run_attempt:
         description: Source Release workflow run attempt.
-        required: true
+        required: false
         type: string
       version:
         description: Display version from the source commit.
@@ -30,18 +35,19 @@ on:
         type: string
 
 permissions:
-  contents: read
+  contents: write
+  # 同分支同架构的缓存更新需要删除旧条目，并托管冷依赖镜像 Release。
   actions: write
 
 concurrency:
-  group: ${{ github.workflow }}-${{ inputs.source_ref }}
+  group: ${{ github.workflow }}-${{ inputs.source_ref }}-${{ inputs.build_only && 'build-only' || 'release' }}
   cancel-in-progress: true
 
 jobs:
   linux:
     name: Linux ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
-    # arm64 的镜像尚未适配，先并行跑起来看结果，通过前不阻塞发布
+    # arm64 在验证稳定前保持非阻塞。
     continue-on-error: ${{ matrix.arch != 'x64' }}
 
     strategy:
@@ -65,9 +71,18 @@ jobs:
       CCACHE_TAG: v4.13.6
       CCACHE_PACKAGE: ccache-4.13.6-linux-${{ matrix.ccache_arch }}-glibc
       CCACHE_SHA256: ${{ matrix.ccache_sha256 }}
-      # 每个架构为完整依赖缓存（镜像层 + mount）预留 2 GiB。
-      # 应用 ccache 的 3G 为十进制；双架构总预算约 9.59 GiB，保留约 0.41 GiB 余量。
-      CCACHE_MAXSIZE: 3G
+      DEPS_RELEASE_PREFIX: deps-linux-${{ matrix.arch }}-v1-
+      LEGACY_LIBS_PREFIX: Linux-libs-${{ matrix.arch }}-
+      LEGACY_CCACHE_PREFIX: Linux-ayugram-${{ matrix.arch }}-
+      SUBMODULES_PREFIX: linux-submodules-v1-
+      RUST_CACHE_PREFIX: linux-twidget-rust-${{ matrix.arch }}-v1-
+      CCACHE_KEY_PREFIX: linux-ccache-v2-${{ matrix.arch }}-
+      # 冷镜像已迁至公开 Release，双架构共享 10 GB Actions Cache，各自享有 4.2G 无驱逐热池。
+      CCACHE_MAXSIZE: 4.2G
+      CCACHE_COMPRESSLEVEL: '5'
+      CCACHE_LIMIT_MULTIPLE: '0.90'
+      CCACHE_PCH_EXTSUM: '1'
+      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
 
     steps:
       - name: Validate dispatcher.
@@ -80,10 +95,60 @@ jobs:
         with:
           repository: Kindness-Net/AstraGram-Desktop
           ref: ${{ inputs.source_sha }}
-          submodules: recursive
+          submodules: false
+          fetch-depth: 1
           persist-credentials: false
 
+      - name: Check out cache maintenance scripts.
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          path: .builder-ci
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Compute source fingerprints.
+        id: fingerprints
+        run: |
+          set -euo pipefail
+          python3 .builder-ci/.github/scripts/submodules_cache.py fingerprints \
+            --repo . \
+            --rust-extra "linux-${{ matrix.arch }}" \
+            --paths-file "$RUNNER_TEMP/submodule-paths.txt"
+
+      - name: Restore submodules cache.
+        id: cache-submodules
+        uses: actions/cache/restore@v6
+        with:
+          path: .builder-ci/submodules-cache
+          key: ${{ env.SUBMODULES_PREFIX }}${{ steps.fingerprints.outputs.submodules_hash }}
+
+      - name: Ensure zstd and populate submodules.
+        id: populate-submodules
+        run: |
+          set -euo pipefail
+          if ! command -v zstd >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y zstd
+          fi
+          archive=".builder-ci/submodules-cache/submodules.tar.zst"
+          if [ "${{ steps.cache-submodules.outputs.cache-hit }}" = "true" ] && [ -f "$archive" ]; then
+            echo "Restoring submodules from cache..."
+            zstd -dc "$archive" | tar -xf -
+            rm -f "$archive"
+            echo "source=cache" >> "$GITHUB_OUTPUT"
+          else
+            echo "Cloning submodules in parallel..."
+            git submodule update --init --recursive --depth 1 --jobs 8
+            mkdir -p .builder-ci/submodules-cache
+            tar --posix --exclude='.git' -cf - -T "$RUNNER_TEMP/submodule-paths.txt" \
+              | zstd -T0 -3 -f -o "$archive"
+            echo "source=clone" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Validate source request.
+        if: ${{ !inputs.build_only }}
         env:
           GH_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ inputs.source_sha }}
@@ -104,6 +169,28 @@ jobs:
             --appupdateversion "$APP_UPDATE_VERSION" \
             --workflow-path .github/workflows/build-release.yml
 
+      - name: Validate standalone source.
+        if: ${{ inputs.build_only }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+          VERSION: ${{ inputs.version }}
+          APP_UPDATE_VERSION: ${{ inputs.appupdateversion }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTOR" = "KiritoXDone"
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$SOURCE_REF" = "refs/heads/main"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(awk '$1 == "AppVersionStrSmall" { print $2 }' Telegram/build/version)" = "$VERSION"
+          test "$(awk '$1 == "AppUpdateVersion" { print $2 }' Telegram/build/version)" = "$APP_UPDATE_VERSION"
+          status=$(gh api "repos/Kindness-Net/AstraGram-Desktop/compare/${SOURCE_SHA}...main" --jq '.status')
+          case "$status" in
+            identical|ahead) ;;
+            *) echo "Source SHA is not an ancestor of main: $status" >&2; exit 1 ;;
+          esac
+
       - name: Install ccache.
         env:
           GH_TOKEN: ${{ github.token }}
@@ -114,50 +201,81 @@ jobs:
           echo "$CCACHE_SHA256  $RUNNER_TEMP/ccache.tar.xz" | sha256sum -c -
           sudo tar xJf "$RUNNER_TEMP/ccache.tar.xz" -C /usr/local/bin \
             --strip-components=1 "$CCACHE_PACKAGE/ccache"
+          rm -f "$RUNNER_TEMP/ccache.tar.xz"
           echo "CCACHE_DIR=$RUNNER_TEMP/.ayugram-cache" >> "$GITHUB_ENV"
 
-      - name: First set up.
+      - name: Determine container image fingerprint.
+        id: image-keys
+        env:
+          INPUT_HASH: ${{ hashFiles('Telegram/build/docker/centos_env/**') }}
         run: |
           set -euo pipefail
-          sudo apt update
-          curl -sSL https://install.python-poetry.org | python3 -
+          echo "tag=${DEPS_RELEASE_PREFIX}${INPUT_HASH:0:20}" >> "$GITHUB_OUTPUT"
+
+      - name: Download container image from GitHub Releases.
+        id: release-libs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 .builder-ci/.github/scripts/release_deps.py download \
+            --repo "$GITHUB_REPOSITORY" \
+            --tag "${{ steps.image-keys.outputs.tag }}" \
+            --output-dir "$RUNNER_TEMP/deps-release"
+
+      - name: Load Release container image.
+        id: load-release-image
+        if: steps.release-libs.outputs.hit == 'exact'
+        run: |
+          set -euo pipefail
+          if python3 .builder-ci/.github/scripts/release_deps.py reassemble \
+            --input-dir "$RUNNER_TEMP/deps-release" \
+            | zstd -dc | docker load; then
+            docker image inspect "$IMAGE_TAG" >/dev/null
+            echo "loaded=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Could not load Release image; rebuilding via Buildx."
+          fi
+          rm -rf "$RUNNER_TEMP/deps-release"
+
+      # 仅在依赖镜像缺失或变更时才拉起 Buildx 与旧缓存迁移。
+      - name: Render Dockerfile.
+        if: steps.load-release-image.outputs.loaded != 'true'
+        run: |
+          set -euo pipefail
+          if ! python3 -c "import jinja2" >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y python3-jinja2
+          fi
           cd Telegram/build/docker/centos_env
-          poetry install
-          # 正式版：DEBUG 与 LTO 均关闭
-          DOCKERFILE=$(DEBUG= LTO= poetry run gen_dockerfile)
-          echo "$DOCKERFILE" > Dockerfile
+          DOCKERFILE=$(DEBUG= LTO= python3 gen_dockerfile.py)
+          printf '%s\n' "$DOCKERFILE" > Dockerfile
           rm -rf __pycache__
 
       - name: Free up disk space.
+        if: steps.load-release-image.outputs.loaded != 'true'
         uses: jlumbroso/free-disk-space@v1.3.1
         with:
           tool-cache: true
 
       - name: Set up Docker Buildx.
         id: setup-buildx
+        if: steps.load-release-image.outputs.loaded != 'true'
         uses: docker/setup-buildx-action@v4
 
-      - name: Check out cache maintenance scripts.
-        uses: actions/checkout@v7
-        with:
-          repository: ${{ github.repository }}
-          ref: ${{ github.sha }}
-          path: .builder-ci
-          sparse-checkout: .github/scripts
-          persist-credentials: false
-
-      - name: Restore libraries cache.
-        id: cache-libs
+      - name: Restore legacy libraries cache.
+        id: cache-libs-legacy
+        if: steps.load-release-image.outputs.loaded != 'true'
         uses: actions/cache/restore@v6
         with:
           path: |
             ${{ runner.temp }}/.buildx-cache
             ${{ runner.temp }}/.mount-cache
-          key: ${{ runner.OS }}-libs-${{ matrix.arch }}-mounts-v2-${{ hashFiles('Telegram/build/docker/centos_env/**') }}
-          restore-keys: ${{ runner.OS }}-libs-${{ matrix.arch }}-
+          key: ${{ env.LEGACY_LIBS_PREFIX }}mounts-v2-${{ hashFiles('Telegram/build/docker/centos_env/**') }}
+          restore-keys: ${{ env.LEGACY_LIBS_PREFIX }}
 
-      # 显式调用官方 CLI，让 mount 导出发生在依赖缓存上传之前。
       - name: Check out cache dance CLI.
+        if: steps.load-release-image.outputs.loaded != 'true'
         uses: actions/checkout@v7
         with:
           repository: reproducible-containers/buildkit-cache-dance
@@ -167,147 +285,254 @@ jobs:
           persist-credentials: false
 
       - name: Restore Docker cache mounts.
+        if: steps.load-release-image.outputs.loaded != 'true'
         env:
           BUILDER: ${{ steps.setup-buildx.outputs.name }}
           MOUNT_CACHE_MAP: '{"${{ runner.temp }}/.mount-cache/var/cache/ccache":"/var/cache/ccache"}'
         run: |
+          mkdir -p "$RUNNER_TEMP/.mount-cache/var/cache/ccache" "$RUNNER_TEMP/.buildx-cache"
           node .buildkit-cache-dance/dist/index.js \
             --builder "$BUILDER" --cache-map "$MOUNT_CACHE_MAP" \
-            --scratch-dir "$RUNNER_TEMP/cache-dance"
+            --scratch-dir "$RUNNER_TEMP/cache-dance" || true
 
       - name: Build dependencies.
+        if: steps.load-release-image.outputs.loaded != 'true'
         uses: docker/build-push-action@v7
         with:
           context: Telegram/build/docker/centos_env
           load: true
           tags: ${{ env.IMAGE_TAG }}
           cache-from: type=local,src=${{ runner.temp }}/.buildx-cache
-          cache-to: type=local,dest=${{ runner.temp }}/.buildx-cache-new,mode=max
 
-      - name: Move cache.
-        run: |
-          set -euo pipefail
-          rm -rf ${{ runner.temp }}/.buildx-cache
-          mv ${{ runner.temp }}/.buildx-cache{-new,}
-
-      - name: Export Docker cache mounts.
-        id: export-mounts
-        continue-on-error: true
-        if: steps.cache-libs.outputs.cache-hit != 'true'
-        env:
-          BUILDER: ${{ steps.setup-buildx.outputs.name }}
-          MOUNT_CACHE_MAP: '{"${{ runner.temp }}/.mount-cache/var/cache/ccache":"/var/cache/ccache"}'
-        run: |
-          set -euo pipefail
-          node .buildkit-cache-dance/dist/index.js --extract \
-            --builder "$BUILDER" --cache-map "$MOUNT_CACHE_MAP" \
-            --scratch-dir "$RUNNER_TEMP/cache-dance"
-          # 384M 只限制依赖编译的 ccache，包含在上述 2 GiB 预算内，不裁剪镜像层。
-          CCACHE_DIR="$RUNNER_TEMP/.mount-cache/var/cache/ccache" \
-            CCACHE_MAXSIZE=384M ccache --cleanup
-
-      # 不再归档下载缓存；保留依赖镜像层和有容量限制的编译 mount。
-      - name: Prepare dependency cache paths.
-        run: |
-          mkdir -p "$RUNNER_TEMP/.mount-cache/var/cache/ccache"
-          rm -rf "$RUNNER_TEMP/.mount-cache/var/cache/dnf"
-
-      - name: Prepare libraries cache update.
-        id: prepare-libs
-        if: steps.export-mounts.outcome == 'success' || steps.cache-libs.outputs.cache-hit == 'true'
-        shell: bash
+      - name: Publish container image to GitHub Releases.
+        id: publish-libs
+        if: steps.load-release-image.outputs.loaded != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          CACHE_PREFIX: ${{ runner.OS }}-libs-${{ matrix.arch }}-
-          CURRENT_KEY: ${{ steps.cache-libs.outputs.cache-primary-key }}
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/.buildx-cache" "$RUNNER_TEMP/.mount-cache" "$RUNNER_TEMP/cache-dance"
+          archive="$RUNNER_TEMP/centos-env-${{ matrix.arch }}.tar.zst"
+          docker save "$IMAGE_TAG" | zstd -T0 -3 -f -o "$archive"
+          size=$(stat -c %s "$archive")
+          echo "Linux ${{ matrix.arch }} container image archive: ${size} bytes"
+          python3 .builder-ci/.github/scripts/release_deps.py upload \
+            --repo "$GITHUB_REPOSITORY" \
+            --tag "${{ steps.image-keys.outputs.tag }}" \
+            --prefix "${{ env.DEPS_RELEASE_PREFIX }}" \
+            --input-file "$archive" \
+            --keep 2
+          rm -f "$archive"
+          echo "published=true" >> "$GITHUB_OUTPUT"
+
+      # Release 镜像就位后立即清理当前架构的旧 Actions Cache 依赖，腾出空间给热缓存。
+      - name: Retire legacy libraries cache.
+        if: steps.load-release-image.outputs.loaded == 'true' || steps.publish-libs.outputs.published == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 .builder-ci/.github/scripts/prepare_cache_save.py \
+            --retire-only \
+            --retire-prefix "$LEGACY_LIBS_PREFIX"
+
+      - name: Prepare submodules cache update.
+        id: prepare-submodules
+        if: steps.populate-submodules.outputs.source == 'clone'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_PREFIX: ${{ env.SUBMODULES_PREFIX }}
+          CURRENT_KEY: ${{ steps.cache-submodules.outputs.cache-primary-key }}
         run: |
           python3 .builder-ci/.github/scripts/prepare_cache_save.py \
             --prefix "$CACHE_PREFIX" --key "$CURRENT_KEY" \
-            "$RUNNER_TEMP/.buildx-cache"
+            --protect-prefix Linux-libs- \
+            --protect-prefix linux-ccache-v2- \
+            --protect-prefix Linux-ayugram- \
+            --protect-prefix linux-twidget-rust- \
+            --max-repo-bytes 9200000000 \
+            .builder-ci/submodules-cache
 
-      - name: Save libraries cache.
-        if: steps.prepare-libs.outputs.save == 'true'
+      - name: Save submodules cache.
+        if: steps.prepare-submodules.outputs.save == 'true'
         uses: actions/cache/save@v6
         with:
-          path: |
-            ${{ runner.temp }}/.buildx-cache
-            ${{ runner.temp }}/.mount-cache
-          key: ${{ steps.cache-libs.outputs.cache-primary-key }}
+          path: .builder-ci/submodules-cache
+          key: ${{ steps.cache-submodules.outputs.cache-primary-key }}
+
+      - name: Clean submodules archive.
+        if: always()
+        run: rm -rf .builder-ci/submodules-cache
+
+      - name: Restore prebuilt Rust widget helper.
+        id: cache-rust
+        uses: actions/cache/restore@v6
+        with:
+          path: .builder-ci/rust-cache
+          key: ${{ env.RUST_CACHE_PREFIX }}${{ steps.fingerprints.outputs.rust_hash }}
 
       - name: Restore build cache.
         id: cache-build
         uses: actions/cache/restore@v6
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ${{ runner.OS }}-ayugram-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: ${{ runner.OS }}-ayugram-${{ matrix.arch }}-
+          key: ${{ env.CCACHE_KEY_PREFIX }}${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ env.CCACHE_KEY_PREFIX }}
+            ${{ env.LEGACY_CCACHE_PREFIX }}
 
       - name: Build AstraGram Desktop.
+        id: build-app
         run: |
           set -euo pipefail
+          mkdir -p "$CCACHE_DIR"
           ccache -z
 
-          docker run --rm \
-          -u $(id -u) \
-          -v $PWD:/usr/src/tdesktop \
-          -v ${{ env.CCACHE_DIR }}:/var/cache/ccache \
-          -e CONFIG=Release \
-          -e CCACHE_SLOPPINESS=pch_defines,time_macros \
-          -e CCACHE_MAXSIZE \
-          $IMAGE_TAG \
-          env -u CCACHE_DISABLE /usr/src/tdesktop/Telegram/build/docker/centos_env/build.sh \
-          -D CMAKE_CONFIGURATION_TYPES=Release \
-          -D TDESKTOP_API_ID=2040 \
-          -D TDESKTOP_API_HASH=b18441a1ff607e10a989891a5462e627 \
-          -D DESKTOP_APP_DISABLE_AUTOUPDATE=OFF \
-          -D DESKTOP_APP_DISABLE_CRASH_REPORTS=OFF \
-          -D ASTRAGRAM_BUILD_PACKER=ON \
-          -D AYUGRAM_BUILD_PACKER=ON
+          ccache_mount=()
+          if docker run --rm -v /usr/local/bin/ccache:/tmp/host-ccache:ro \
+            "$IMAGE_TAG" /tmp/host-ccache --version >/dev/null 2>&1; then
+            echo "Using host ccache inside container:"
+            docker run --rm -v /usr/local/bin/ccache:/tmp/host-ccache:ro \
+              "$IMAGE_TAG" /tmp/host-ccache --version | head -1
+            ccache_mount=(-v /usr/local/bin/ccache:/usr/bin/ccache:ro)
+          else
+            echo "Using container built-in ccache:"
+            docker run --rm "$IMAGE_TAG" ccache --version | head -1
+          fi
 
-      - name: Count ccache misses.
-        id: ccache-stats
+          rust_cmake_args=()
+          if [ -f ".builder-ci/rust-cache/libtwidget_helper_ffi.a" ]; then
+            echo "Using cached libtwidget_helper_ffi.a"
+            rust_cmake_args=(-D ASTRAGRAM_PREBUILT_WIDGET_HELPER_RUST=/usr/src/tdesktop/.builder-ci/rust-cache/libtwidget_helper_ffi.a)
+          fi
+
+          docker run --rm \
+            -u "$(id -u)" \
+            -v "$PWD:/usr/src/tdesktop" \
+            -v "$CCACHE_DIR:/var/cache/ccache" \
+            ${ccache_mount[@]+"${ccache_mount[@]}"} \
+            -e CONFIG=Release \
+            -e CCACHE_SLOPPINESS \
+            -e CCACHE_MAXSIZE \
+            -e CCACHE_COMPRESSLEVEL \
+            -e CCACHE_LIMIT_MULTIPLE \
+            -e CCACHE_PCH_EXTSUM \
+            "$IMAGE_TAG" \
+            env -u CCACHE_DISABLE /usr/src/tdesktop/Telegram/build/docker/centos_env/build.sh \
+            -D CMAKE_CONFIGURATION_TYPES=Release \
+            -D CMAKE_EXE_LINKER_FLAGS_RELEASE=-fuse-ld=lld \
+            -D TDESKTOP_API_ID=2040 \
+            -D TDESKTOP_API_HASH=b18441a1ff607e10a989891a5462e627 \
+            -D DESKTOP_APP_DISABLE_AUTOUPDATE=OFF \
+            -D DESKTOP_APP_DISABLE_CRASH_REPORTS=OFF \
+            -D ASTRAGRAM_BUILD_PACKER=ON \
+            -D AYUGRAM_BUILD_PACKER=ON \
+            ${rust_cmake_args[@]+"${rust_cmake_args[@]}"}
+
+      - name: Stage prebuilt Rust widget helper for caching.
+        id: stage-rust
+        if: ${{ !cancelled() && steps.cache-rust.outputs.cache-hit != 'true' }}
         run: |
           set -euo pipefail
-          MISSES=$(ccache --print-stats | sed -n 's/^cache_miss\t//p' | head -1)
-          case "$MISSES" in (*[!0-9]*|'') MISSES=0;; esac
-          echo "misses=$MISSES" >> $GITHUB_OUTPUT
-          echo "ccache misses this run: $MISSES"
+          built="out/widget_helper_rust/libtwidget_helper_ffi.a"
+          if [ -f "$built" ]; then
+            mkdir -p .builder-ci/rust-cache
+            cp -f "$built" .builder-ci/rust-cache/libtwidget_helper_ffi.a
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Enforce compiler cache budget.
-        run: ccache --cleanup
-
-      - name: Prepare compiler cache update.
-        id: prepare-ccache
-        if: github.ref_name == github.event.repository.default_branch && fromJSON(steps.ccache-stats.outputs.misses) > 300
-        shell: bash
+      - name: Prepare Rust cache update.
+        id: prepare-rust
+        if: ${{ !cancelled() && steps.stage-rust.outputs.ready == 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
-          CACHE_PREFIX: ${{ runner.OS }}-ayugram-${{ matrix.arch }}-
-          CURRENT_KEY: ${{ steps.cache-build.outputs.cache-primary-key }}
+          CACHE_PREFIX: ${{ env.RUST_CACHE_PREFIX }}
+          CURRENT_KEY: ${{ steps.cache-rust.outputs.cache-primary-key }}
         run: |
           python3 .builder-ci/.github/scripts/prepare_cache_save.py \
             --prefix "$CACHE_PREFIX" --key "$CURRENT_KEY" \
+            --protect-prefix Linux-libs- \
+            --protect-prefix linux-ccache-v2- \
+            --protect-prefix Linux-ayugram- \
+            --protect-prefix linux-submodules-v1- \
+            --protect-prefix linux-twidget-rust- \
+            --max-repo-bytes 9200000000 \
+            .builder-ci/rust-cache
+
+      - name: Save prebuilt Rust widget helper cache.
+        if: ${{ !cancelled() && steps.prepare-rust.outputs.save == 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: .builder-ci/rust-cache
+          key: ${{ steps.cache-rust.outputs.cache-primary-key }}
+
+      - name: Count ccache stats and prune stale objects.
+        id: ccache-stats
+        if: ${{ !cancelled() && steps.build-app.outcome != 'skipped' }}
+        run: |
+          set -euo pipefail
+          ccache --show-stats
+          hits=$(ccache --print-stats | awk -F'\t' '$1=="direct_cache_hit"||$1=="preprocessed_cache_hit"{s+=$2} END{print s+0}')
+          misses=$(ccache --print-stats | sed -n 's/^cache_miss\t//p' | head -1)
+          case "$misses" in (*[!0-9]*|'') misses=0;; esac
+          ccache --evict-older-than=14d --cleanup
+          echo "hits=$hits" >> "$GITHUB_OUTPUT"
+          echo "misses=$misses" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Linux ${{ matrix.arch }} Build Metrics"
+            echo "- Image source: \`${{ steps.release-libs.outputs.hit }}\` (\`${{ steps.image-keys.outputs.tag }}\`)"
+            echo "- Submodules: \`${{ steps.populate-submodules.outputs.source }}\`"
+            echo "- Rust widget helper: \`${{ steps.cache-rust.outputs.cache-hit == 'true' && 'cache-hit' || 'rebuilt' }}\`"
+            echo "- ccache: **${hits} hits / ${misses} misses**"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Prepare compiler cache update.
+        id: prepare-ccache
+        if: >-
+          !cancelled() &&
+          steps.ccache-stats.outcome == 'success' &&
+          (fromJSON(steps.ccache-stats.outputs.misses) >= 25 || !startsWith(steps.cache-build.outputs.cache-matched-key, env.CCACHE_KEY_PREFIX))
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_PREFIX: ${{ env.CCACHE_KEY_PREFIX }}
+          CURRENT_KEY: ${{ steps.cache-build.outputs.cache-primary-key }}
+          DEPS_ON_RELEASE: ${{ steps.load-release-image.outputs.loaded == 'true' || steps.publish-libs.outputs.published == 'true' }}
+        run: |
+          retire_args=(--retire-prefix "$LEGACY_CCACHE_PREFIX")
+          if [ "$DEPS_ON_RELEASE" = "true" ]; then
+            retire_args+=(--retire-prefix "$LEGACY_LIBS_PREFIX")
+          fi
+          python3 .builder-ci/.github/scripts/prepare_cache_save.py \
+            --prefix "$CACHE_PREFIX" --key "$CURRENT_KEY" \
+            --protect-prefix Linux-libs- \
+            --protect-prefix linux-ccache-v2- \
+            --protect-prefix linux-submodules-v1- \
+            --protect-prefix linux-twidget-rust- \
+            --max-repo-bytes 9200000000 \
+            "${retire_args[@]}" \
             "$CCACHE_DIR"
 
       - name: Save build cache.
-        if: steps.prepare-ccache.outputs.save == 'true'
+        if: ${{ !cancelled() && steps.prepare-ccache.outputs.save == 'true' }}
         uses: actions/cache/save@v6
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ${{ steps.cache-build.outputs.cache-primary-key }}
 
-      - name: Check release output.
+      - name: Check and strip release output.
         run: |
           set -euo pipefail
           filePath="out/Release/AstraGram"
-          if test -f "$filePath"; then
-            echo "Build successfully done! :)"
-            size=$(stat -c %s "$filePath")
-            echo "File size of ${filePath}: ${size} Bytes."
-          else
-            echo "Build error, output file does not exist."
-            exit 1
-          fi
+          test -f "$filePath"
+          before=$(stat -c %s "$filePath")
+          # 使用官方 minidebug.sh 保留函数名符号表（.gnu_debugdata），同时大幅缩小体积与打包耗时。
+          docker run --rm \
+            -u "$(id -u)" \
+            -v "$PWD:/usr/src/tdesktop" \
+            -w /usr/src/tdesktop \
+            "$IMAGE_TAG" \
+            bash Telegram/build/minidebug.sh "$filePath"
+          after=$(stat -c %s "$filePath")
+          echo "AstraGram binary: ${before} -> ${after} bytes"
 
       - name: Package release output.
         run: |
@@ -324,6 +549,7 @@ jobs:
       # Packer 链接容器内的库，并按编译架构生成独立更新包。
       - name: Pack update.
         id: update
+        if: ${{ !inputs.build_only }}
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
         run: |
@@ -343,6 +569,7 @@ jobs:
           echo "path=$update" >> "$GITHUB_OUTPUT"
 
       - name: Write artifact provenance.
+        if: ${{ !inputs.build_only }}
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}
           SOURCE_REF: ${{ inputs.source_ref }}
@@ -374,9 +601,10 @@ jobs:
       - name: Upload artifact.
         uses: actions/upload-artifact@v7
         with:
-          name: AstraGram-Linux-${{ matrix.arch }}
+          name: ${{ inputs.build_only && format('Validation-{0}-AstraGram-Linux-{1}', inputs.source_sha, matrix.arch) || format('AstraGram-Linux-{0}', matrix.arch) }}
           path: |
             out/Release/AstraGram-v*-linux-${{ matrix.arch }}.zip
             out/Release/${{ matrix.updater }}*
             out/Release/provenance-linux-${{ matrix.arch }}.json
+          if-no-files-found: error
           retention-days: 7
